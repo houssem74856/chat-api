@@ -1,16 +1,20 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::convert::Infallible;
 
 use axum::{
     http::StatusCode,
-    extract::State,
-    routing::post,
+    extract::{State, Query},
+    routing::{get, post},
+    response::{sse::{Event, KeepAlive}, Sse},
     Json, Router
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use futures_util::Stream;
 
 #[derive(Deserialize)]
 struct CreateUserRequest {
@@ -47,6 +51,18 @@ struct GetRoomMessagesRequest {
     room_name: String,
 }
 
+#[derive(Deserialize)]
+struct SubscribeRoomRequest {
+    user_name: String,
+    room_name: String,
+}
+
+#[derive(Clone)]
+struct Room {
+    messages: Vec<Message>,
+    sender: broadcast::Sender<Message>
+}
+
 #[derive(Serialize, Clone)]
 struct Message {
     author: String,
@@ -56,7 +72,7 @@ struct Message {
 #[derive(Clone)]
 struct AppState {
     users:  Arc<Mutex<HashMap<String, HashSet<String>>>>,
-    rooms:  Arc<Mutex<HashMap<String, Vec<Message>>>>
+    rooms:  Arc<Mutex<HashMap<String, Room>>>
 }
 
 #[tokio::main]
@@ -73,6 +89,7 @@ async fn main() {
     .route("/room/join", post(join_room))
     .route("/user/get_rooms", post(get_user_rooms))
     .route("/room/get_messages", post(get_room_messages))
+    .route("/room/subscribe", get(subscribe_room))
     .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:3000")
@@ -116,7 +133,9 @@ async fn create_room(
         return Err((StatusCode::FORBIDDEN, format!("room_name {} already taken", payload.room_name)));
     }
 
-    rooms.insert(payload.room_name.clone(), vec![]);
+    let (tx, _rx) = broadcast::channel(100);
+
+    rooms.insert(payload.room_name.clone(), Room {messages: vec![], sender: tx});
 
     if let Some(user) = users.get_mut(&payload.user_name) {
         user.insert(payload.room_name.clone());
@@ -152,7 +171,8 @@ async fn create_message(
     };
 
     if let Some(room) = rooms.get_mut(&payload.room_name) {
-        room.push(msg);
+        room.messages.push(msg.clone());
+        let _ = room.sender.send(msg.clone()); 
     }
 
     return Ok(Json("message sent".to_string()));
@@ -220,5 +240,46 @@ async fn get_room_messages(
         }
     }
 
-    return Ok(Json(rooms.get(&payload.room_name).cloned().unwrap()));
+    return Ok(Json(rooms.get(&payload.room_name).cloned().unwrap().messages));
+}
+
+async fn subscribe_room(
+    State(state): State<AppState>,
+    Query(payload): Query<SubscribeRoomRequest>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
+    let users = state.users.lock();
+    let rooms = state.rooms.lock();
+
+    let user = match users.get(&payload.user_name) {
+        Some(u) => u,
+        None => {
+            return Err((StatusCode::NOT_FOUND, format!("user {} not found", payload.user_name)));
+        }
+    };
+
+    let room = match rooms.get(&payload.room_name) {
+        Some(r) => r,
+        None => {
+            return Err((StatusCode::NOT_FOUND, format!("room {} not found", payload.room_name)));
+        }
+    };
+
+    if !user.contains(&payload.room_name) {
+        return Err((StatusCode::FORBIDDEN, format!("user {} is not a member of room {}", payload.user_name, payload.room_name)));
+    }
+
+    let mut rx = room.sender.subscribe();
+
+    let stream = async_stream::stream! {
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    yield Ok(Event::default().json_data(msg).unwrap());
+                }
+                Err(_) => break,
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
