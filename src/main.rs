@@ -1,24 +1,27 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use axum::{
+    Json, Router,
+    extract::{Query, State},
     http::StatusCode,
-    extract::{State, Query},
+    response::{
+        Sse,
+        sse::{Event, KeepAlive},
+    },
     routing::{get, post},
-    response::{sse::{Event, KeepAlive}, Sse},
-    Json, Router
 };
+use futures_util::Stream;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-use futures_util::Stream;
 
 #[derive(Deserialize)]
 struct CreateUserRequest {
-    user_name: String
+    user_name: String,
 }
 
 #[derive(Deserialize)]
@@ -60,7 +63,7 @@ struct SubscribeRoomRequest {
 #[derive(Clone)]
 struct Room {
     messages: Vec<Message>,
-    sender: broadcast::Sender<Message>
+    sender: broadcast::Sender<Message>,
 }
 
 #[derive(Serialize, Clone)]
@@ -71,26 +74,26 @@ struct Message {
 
 #[derive(Clone)]
 struct AppState {
-    users:  Arc<Mutex<HashMap<String, HashSet<String>>>>,
-    rooms:  Arc<Mutex<HashMap<String, Room>>>
+    users: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    rooms: Arc<Mutex<HashMap<String, Room>>>,
 }
 
 #[tokio::main]
 async fn main() {
     let state = AppState {
         users: Arc::new(Mutex::new(HashMap::new())),
-        rooms: Arc::new(Mutex::new(HashMap::new()))
+        rooms: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let app = Router::new()
-    .route("/user/create", post(create_user))
-    .route("/room/create", post(create_room))
-    .route("/message/create", post(create_message))
-    .route("/room/join", post(join_room))
-    .route("/user/get_rooms", post(get_user_rooms))
-    .route("/room/get_messages", post(get_room_messages))
-    .route("/room/subscribe", get(subscribe_room))
-    .with_state(state);
+        .route("/user/create", post(create_user))
+        .route("/room/create", post(create_room))
+        .route("/message/create", post(create_message))
+        .route("/room/join", post(join_room))
+        .route("/user/get_rooms", post(get_user_rooms))
+        .route("/room/get_messages", post(get_room_messages))
+        .route("/room/subscribe", get(subscribe_room))
+        .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:3000")
         .await
@@ -98,9 +101,7 @@ async fn main() {
 
     println!("Server running on http://localhost:3000");
 
-    axum::serve(listener, app)
-        .await
-        .unwrap();
+    axum::serve(listener, app).await.unwrap();
 }
 
 async fn create_user(
@@ -110,7 +111,10 @@ async fn create_user(
     let mut users = state.users.lock();
 
     if users.contains_key(&payload.user_name) {
-        return Err((StatusCode::FORBIDDEN, format!("user_name {} already taken", payload.user_name)));
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("user_name {} already taken", payload.user_name),
+        ));
     }
 
     users.insert(payload.user_name.clone(), HashSet::new());
@@ -126,22 +130,37 @@ async fn create_room(
     let mut rooms = state.rooms.lock();
 
     if !users.contains_key(&payload.user_name) {
-        return Err((StatusCode::NOT_FOUND, format!("user {} not found", payload.user_name)));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("user {} not found", payload.user_name),
+        ));
     }
 
     if rooms.contains_key(&payload.room_name) {
-        return Err((StatusCode::FORBIDDEN, format!("room_name {} already taken", payload.room_name)));
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!("room_name {} already taken", payload.room_name),
+        ));
     }
 
     let (tx, _rx) = broadcast::channel(100);
 
-    rooms.insert(payload.room_name.clone(), Room {messages: vec![], sender: tx});
+    rooms.insert(
+        payload.room_name.clone(),
+        Room {
+            messages: vec![],
+            sender: tx,
+        },
+    );
 
     if let Some(user) = users.get_mut(&payload.user_name) {
         user.insert(payload.room_name.clone());
     }
 
-    return Ok(Json(format!("{} created room {}", payload.user_name, payload.room_name)));
+    return Ok(Json(format!(
+        "{} created room {}",
+        payload.user_name, payload.room_name
+    )));
 }
 
 async fn create_message(
@@ -152,16 +171,28 @@ async fn create_message(
     let mut rooms = state.rooms.lock();
 
     if !users.contains_key(&payload.user_name) {
-        return Err((StatusCode::NOT_FOUND, format!("user {} not found", payload.user_name)));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("user {} not found", payload.user_name),
+        ));
     }
 
     if !rooms.contains_key(&payload.room_name) {
-        return Err((StatusCode::NOT_FOUND, format!("room {} not found", payload.room_name)));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("room {} not found", payload.room_name),
+        ));
     }
 
     if let Some(user) = users.get(&payload.user_name) {
         if !user.contains(&payload.room_name) {
-            return Err((StatusCode::FORBIDDEN, format!("user {} is not a member of room {}", payload.user_name, payload.room_name)));
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "user {} is not a member of room {}",
+                    payload.user_name, payload.room_name
+                ),
+            ));
         }
     }
 
@@ -172,7 +203,7 @@ async fn create_message(
 
     if let Some(room) = rooms.get_mut(&payload.room_name) {
         room.messages.push(msg.clone());
-        let _ = room.sender.send(msg.clone()); 
+        let _ = room.sender.send(msg.clone());
     }
 
     return Ok(Json("message sent".to_string()));
@@ -186,16 +217,28 @@ async fn join_room(
     let rooms = state.rooms.lock();
 
     if !users.contains_key(&payload.user_name) {
-        return Err((StatusCode::NOT_FOUND, format!("user {} not found", payload.user_name)));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("user {} not found", payload.user_name),
+        ));
     }
 
     if !rooms.contains_key(&payload.room_name) {
-        return Err((StatusCode::NOT_FOUND, format!("room {} not found", payload.room_name)));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("room {} not found", payload.room_name),
+        ));
     }
 
     if let Some(user) = users.get(&payload.user_name) {
         if user.contains(&payload.room_name) {
-            return Err((StatusCode::FORBIDDEN, format!("user {} is already a member of room {}", payload.user_name, payload.room_name)));
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "user {} is already a member of room {}",
+                    payload.user_name, payload.room_name
+                ),
+            ));
         }
     }
 
@@ -203,7 +246,10 @@ async fn join_room(
         user.insert(payload.room_name.clone());
     }
 
-    return Ok(Json(format!("{} joined room {}", payload.user_name, payload.room_name)));
+    return Ok(Json(format!(
+        "{} joined room {}",
+        payload.user_name, payload.room_name
+    )));
 }
 
 async fn get_user_rooms(
@@ -213,7 +259,10 @@ async fn get_user_rooms(
     let users = state.users.lock();
 
     if !users.contains_key(&payload.user_name) {
-        return Err((StatusCode::NOT_FOUND, format!("user {} not found", payload.user_name)));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("user {} not found", payload.user_name),
+        ));
     }
 
     return Ok(Json(users.get(&payload.user_name).cloned().unwrap()));
@@ -227,20 +276,34 @@ async fn get_room_messages(
     let rooms = state.rooms.lock();
 
     if !users.contains_key(&payload.user_name) {
-        return Err((StatusCode::NOT_FOUND, format!("user {} not found", payload.user_name)));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("user {} not found", payload.user_name),
+        ));
     }
 
     if !rooms.contains_key(&payload.room_name) {
-        return Err((StatusCode::NOT_FOUND, format!("room {} not found", payload.room_name)));
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("room {} not found", payload.room_name),
+        ));
     }
 
     if let Some(user) = users.get(&payload.user_name) {
         if !user.contains(&payload.room_name) {
-            return Err((StatusCode::FORBIDDEN, format!("user {} is not a member of room {}", payload.user_name, payload.room_name)));
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "user {} is not a member of room {}",
+                    payload.user_name, payload.room_name
+                ),
+            ));
         }
     }
 
-    return Ok(Json(rooms.get(&payload.room_name).cloned().unwrap().messages));
+    return Ok(Json(
+        rooms.get(&payload.room_name).cloned().unwrap().messages,
+    ));
 }
 
 async fn subscribe_room(
@@ -253,26 +316,38 @@ async fn subscribe_room(
     let user = match users.get(&payload.user_name) {
         Some(u) => u,
         None => {
-            return Err((StatusCode::NOT_FOUND, format!("user {} not found", payload.user_name)));
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("user {} not found", payload.user_name),
+            ));
         }
     };
 
     let room = match rooms.get(&payload.room_name) {
         Some(r) => r,
         None => {
-            return Err((StatusCode::NOT_FOUND, format!("room {} not found", payload.room_name)));
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("room {} not found", payload.room_name),
+            ));
         }
     };
 
     if !user.contains(&payload.room_name) {
-        return Err((StatusCode::FORBIDDEN, format!("user {} is not a member of room {}", payload.user_name, payload.room_name)));
+        return Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "user {} is not a member of room {}",
+                payload.user_name, payload.room_name
+            ),
+        ));
     }
 
     let mut rx = room.sender.subscribe();
 
     let stream = async_stream::stream! {
         loop {
-            match rx.recv().await {
+         match rx.recv().await {
                 Ok(msg) => {
                     yield Ok(Event::default().json_data(msg).unwrap());
                 }
